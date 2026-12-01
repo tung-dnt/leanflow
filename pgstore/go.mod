@@ -7,7 +7,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/postgres v0.45.0
-	github.com/tung-dnt/leanflow v0.0.0
+	github.com/tung-dnt/leanflow v0.1.0
 )
 
 require (
