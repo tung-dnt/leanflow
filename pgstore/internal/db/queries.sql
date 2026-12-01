@@ -63,6 +63,7 @@ FOR UPDATE;
 UPDATE workflow_entities p
 SET next_run_at = NOW(), updated_at = NOW()
 WHERE p.id = sqlc.arg(id)::text
+  AND p.finished_at IS NULL
   AND NOT EXISTS (SELECT 1 FROM workflow_entities c WHERE c.parent_id = p.id AND c.finished_at IS NULL);
 
 -- name: WorkflowChildrenFinished :one
@@ -128,8 +129,9 @@ FOR UPDATE;
 UPDATE workflow_entities
 SET lease_token = NULL,
     lease_until = NULL,
-    -- A cancelled entity is not to run again, whatever its last run asked for.
-    next_run_at = CASE WHEN cancelled_at IS NULL THEN NOW() + sqlc.narg(after_ms)::bigint * INTERVAL '1 millisecond' END,
+    -- A finished entity, cancelled ones included, is not to run again, whatever its last run asked for: a run that was
+    -- stopped after its final move would otherwise make it due.
+    next_run_at = CASE WHEN finished_at IS NULL THEN NOW() + sqlc.narg(after_ms)::bigint * INTERVAL '1 millisecond' END,
     updated_at = NOW()
 WHERE id = sqlc.arg(id)::text AND lease_token = sqlc.arg(lease_token)::uuid;
 
