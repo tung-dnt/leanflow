@@ -2,6 +2,7 @@ package pgstore_test
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -111,7 +112,7 @@ func versioned(t *testing.T, name string, version int, p *probe) *flow {
 		Failed:  "failed",
 		Transitions: []pgEdge{
 			{To: "parked"},
-			{From: "parked", To: "done", Do: p.do("v" + string(rune('0'+version)))},
+			{From: "parked", To: "done", Do: p.do("v" + strconv.Itoa(version))},
 			{From: "parked", To: "failed", When: workflow.Never[*entity]},
 		},
 	})

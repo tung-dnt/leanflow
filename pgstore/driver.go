@@ -115,7 +115,7 @@ func Register[P any](d *Driver, o *workflow.Orchestrator[*Instance[P], pgx.Tx]) 
 	if o.Version() > math.MaxInt32 {
 		return fmt.Errorf("%w: %s: version %d is out of range", workflow.ErrInvalidDefinition, o.Name(), o.Version())
 	}
-	key := keyOf(o.Name(), int32(o.Version()))
+	key := keyOf(o.Name(), o.Version())
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -132,14 +132,14 @@ func Register[P any](d *Driver, o *workflow.Orchestrator[*Instance[P], pgx.Tx]) 
 }
 
 // keyOf is the key of a version of a definition, as the driver's queries match it: name:version.
-func keyOf(name string, version int32) string { return name + ":" + strconv.Itoa(int(version)) }
+func keyOf(name string, version int) string { return name + ":" + strconv.Itoa(version) }
 
 // lookup is the registered workflow of the version of the definition.
 func (d *Driver) lookup(name string, version int32) (runner, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	r, ok := d.runners[keyOf(name, version)]
+	r, ok := d.runners[keyOf(name, int(version))]
 
 	return r, ok
 }
@@ -274,7 +274,7 @@ func (d *Driver) Advance(ctx context.Context, id string, to workflow.State, payl
 	}
 	r, ok := d.lookup(kind.Definition, kind.Version)
 	if !ok {
-		return workflow.Result{}, fmt.Errorf("%w: %q is an entity of %q, which is not registered with this driver", workflow.ErrInvalidDefinition, id, keyOf(kind.Definition, kind.Version))
+		return workflow.Result{}, fmt.Errorf("%w: %q is an entity of %q, which is not registered with this driver", workflow.ErrInvalidDefinition, id, keyOf(kind.Definition, int(kind.Version)))
 	}
 
 	res, err := r.advance(ctx, id, to, payload)
@@ -324,7 +324,7 @@ func (d *Driver) runLeased(ctx context.Context, l lease, start time.Time) (workf
 	if !ok {
 		d.releaseUnrun(ctx, l)
 
-		return workflow.Result{}, fmt.Errorf("%w: %q is an entity of %q, which is not registered with this driver", workflow.ErrInvalidDefinition, l.ID, keyOf(l.Definition, l.Version))
+		return workflow.Result{}, fmt.Errorf("%w: %q is an entity of %q, which is not registered with this driver", workflow.ErrInvalidDefinition, l.ID, keyOf(l.Definition, int(l.Version)))
 	}
 
 	ctx = withLease(ctx, l.LeaseToken)

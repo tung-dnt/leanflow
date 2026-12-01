@@ -54,8 +54,11 @@ const maxConns = 32
 
 // TestMain builds a throwaway schema from the embedded migrations, so that the tests of the store and the driver run
 // the exact DDL and queries that production runs. The tests of the runner itself, which use an in-memory Entity,
-// share the process and do not touch it.
+// share the process and do not touch it. In the process that the crash test kills, it runs that process's part instead.
 func TestMain(m *testing.M) {
+	if spec := os.Getenv(crashChild); spec != "" {
+		os.Exit(runCrashChild(spec))
+	}
 	os.Exit(runTests(m))
 }
 

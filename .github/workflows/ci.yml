@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: leanflow
+          POSTGRES_PASSWORD: leanflow
+          POSTGRES_DB: leanflow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U leanflow -d leanflow_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # The pgstore tests use this server, each in a schema of its own, instead of starting a container.
+      LEANFLOW_TEST_DATABASE_URL: postgres://leanflow:leanflow@localhost:5432/leanflow_test?sslmode=disable
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: "**/go.sum"
+
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.14.0
+          install-only: true
+
+      - uses: extractions/setup-just@v4
+
+      # Every gate runs even when an earlier one failed, so one run shows all that is wrong.
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: just lint
+
+      - name: Generated code
+        if: ${{ !cancelled() }}
+        run: just sqlc-verify
+
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: just test
+
+      - name: Crash recovery (SIGKILL against PostgreSQL)
+        if: ${{ !cancelled() }}
+        run: just recovery
