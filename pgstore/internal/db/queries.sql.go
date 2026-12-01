@@ -11,18 +11,41 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const cancelWorkflowEntity = `-- name: CancelWorkflowEntity :one
+UPDATE workflow_entities
+SET cancelled_at = NOW(), finished_at = NOW(), next_run_at = NULL, updated_at = NOW()
+WHERE id = $1::text AND definition = $2::text AND finished_at IS NULL
+RETURNING parent_id
+`
+
+type CancelWorkflowEntityParams struct {
+	ID         string
+	Definition string
+}
+
+// Cancels an entity of the definition, of any version, that is not finished: it keeps its status, is due no more, and
+// counts as finished for the join of its parent. No row: it does not exist, or is finished already.
+func (q *Queries) CancelWorkflowEntity(ctx context.Context, arg CancelWorkflowEntityParams) (pgtype.Text, error) {
+	row := q.db.QueryRow(ctx, cancelWorkflowEntity, arg.ID, arg.Definition)
+	var parent_id pgtype.Text
+	err := row.Scan(&parent_id)
+	return parent_id, err
+}
+
 const claimWorkflowEntity = `-- name: ClaimWorkflowEntity :one
 UPDATE workflow_entities
 SET attempts = attempts + 1, updated_at = NOW()
-WHERE id = $1::text AND definition = $2::text AND status = $3::text
-  AND (lease_token = $4::uuid
-       OR ($4::uuid IS NULL AND (lease_until IS NULL OR lease_until < NOW())))
-RETURNING id, definition, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, created_at, updated_at
+WHERE id = $1::text AND definition = $2::text AND version = $3::integer
+  AND status = $4::text
+  AND (lease_token = $5::uuid
+       OR ($5::uuid IS NULL AND (lease_until IS NULL OR lease_until < NOW())))
+RETURNING id, definition, version, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, cancelled_at, created_at, updated_at
 `
 
 type ClaimWorkflowEntityParams struct {
 	ID         string
 	Definition string
+	Version    int32
 	Status     string
 	LeaseToken pgtype.UUID
 }
@@ -32,6 +55,7 @@ func (q *Queries) ClaimWorkflowEntity(ctx context.Context, arg ClaimWorkflowEnti
 	row := q.db.QueryRow(ctx, claimWorkflowEntity,
 		arg.ID,
 		arg.Definition,
+		arg.Version,
 		arg.Status,
 		arg.LeaseToken,
 	)
@@ -39,6 +63,7 @@ func (q *Queries) ClaimWorkflowEntity(ctx context.Context, arg ClaimWorkflowEnti
 	err := row.Scan(
 		&i.ID,
 		&i.Definition,
+		&i.Version,
 		&i.Status,
 		&i.Attempts,
 		&i.NextRunAt,
@@ -48,6 +73,7 @@ func (q *Queries) ClaimWorkflowEntity(ctx context.Context, arg ClaimWorkflowEnti
 		&i.LeaseToken,
 		&i.LeaseUntil,
 		&i.FinishedAt,
+		&i.CancelledAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -55,21 +81,23 @@ func (q *Queries) ClaimWorkflowEntity(ctx context.Context, arg ClaimWorkflowEnti
 }
 
 const getWorkflowEntity = `-- name: GetWorkflowEntity :one
-SELECT id, definition, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, created_at, updated_at FROM workflow_entities
-WHERE id = $1::text AND definition = $2::text
+SELECT id, definition, version, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, cancelled_at, created_at, updated_at FROM workflow_entities
+WHERE id = $1::text AND definition = $2::text AND version = $3::integer
 `
 
 type GetWorkflowEntityParams struct {
 	ID         string
 	Definition string
+	Version    int32
 }
 
 func (q *Queries) GetWorkflowEntity(ctx context.Context, arg GetWorkflowEntityParams) (WorkflowEntity, error) {
-	row := q.db.QueryRow(ctx, getWorkflowEntity, arg.ID, arg.Definition)
+	row := q.db.QueryRow(ctx, getWorkflowEntity, arg.ID, arg.Definition, arg.Version)
 	var i WorkflowEntity
 	err := row.Scan(
 		&i.ID,
 		&i.Definition,
+		&i.Version,
 		&i.Status,
 		&i.Attempts,
 		&i.NextRunAt,
@@ -79,14 +107,34 @@ func (q *Queries) GetWorkflowEntity(ctx context.Context, arg GetWorkflowEntityPa
 		&i.LeaseToken,
 		&i.LeaseUntil,
 		&i.FinishedAt,
+		&i.CancelledAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err
 }
 
+const getWorkflowEntityVersion = `-- name: GetWorkflowEntityVersion :one
+SELECT definition, version FROM workflow_entities
+WHERE id = $1::text
+`
+
+type GetWorkflowEntityVersionRow struct {
+	Definition string
+	Version    int32
+}
+
+// Which definition, and which version of it, the entity belongs to.
+func (q *Queries) GetWorkflowEntityVersion(ctx context.Context, id string) (GetWorkflowEntityVersionRow, error) {
+	row := q.db.QueryRow(ctx, getWorkflowEntityVersion, id)
+	var i GetWorkflowEntityVersionRow
+	err := row.Scan(&i.Definition, &i.Version)
+	return i, err
+}
+
 const getWorkflowLease = `-- name: GetWorkflowLease :one
 SELECT status,
+       (cancelled_at IS NOT NULL)::boolean AS cancelled,
        COALESCE((EXTRACT(EPOCH FROM (lease_until - NOW())) * 1000)::bigint, 0)::bigint AS leased_ms,
        COALESCE((EXTRACT(EPOCH FROM (next_run_at - NOW())) * 1000)::bigint, 0)::bigint AS due_in_ms
 FROM workflow_entities
@@ -94,9 +142,10 @@ WHERE id = $1::text
 `
 
 type GetWorkflowLeaseRow struct {
-	Status   string
-	LeasedMs int64
-	DueInMs  int64
+	Status    string
+	Cancelled bool
+	LeasedMs  int64
+	DueInMs   int64
 }
 
 // Why LeaseWorkflowEntity took no row: how long a live lease still holds it, and how long until it is due, in
@@ -104,23 +153,29 @@ type GetWorkflowLeaseRow struct {
 func (q *Queries) GetWorkflowLease(ctx context.Context, id string) (GetWorkflowLeaseRow, error) {
 	row := q.db.QueryRow(ctx, getWorkflowLease, id)
 	var i GetWorkflowLeaseRow
-	err := row.Scan(&i.Status, &i.LeasedMs, &i.DueInMs)
+	err := row.Scan(
+		&i.Status,
+		&i.Cancelled,
+		&i.LeasedMs,
+		&i.DueInMs,
+	)
 	return i, err
 }
 
 const insertWorkflowEntity = `-- name: InsertWorkflowEntity :one
-INSERT INTO workflow_entities (id, definition, status, payload, parent_id, next_run_at)
+INSERT INTO workflow_entities (id, definition, version, status, payload, parent_id, next_run_at)
 VALUES (
-    $1::text, $2::text, $3::text, $4::jsonb,
-    $5::text, CASE WHEN $6::boolean THEN NOW() END
+    $1::text, $2::text, $3::integer, $4::text, $5::jsonb,
+    $6::text, CASE WHEN $7::boolean THEN NOW() END
 )
 ON CONFLICT (id) DO NOTHING
-RETURNING id, definition, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, created_at, updated_at
+RETURNING id, definition, version, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, cancelled_at, created_at, updated_at
 `
 
 type InsertWorkflowEntityParams struct {
 	ID         string
 	Definition string
+	Version    int32
 	Status     string
 	Payload    []byte
 	ParentID   pgtype.Text
@@ -133,6 +188,7 @@ func (q *Queries) InsertWorkflowEntity(ctx context.Context, arg InsertWorkflowEn
 	row := q.db.QueryRow(ctx, insertWorkflowEntity,
 		arg.ID,
 		arg.Definition,
+		arg.Version,
 		arg.Status,
 		arg.Payload,
 		arg.ParentID,
@@ -142,6 +198,7 @@ func (q *Queries) InsertWorkflowEntity(ctx context.Context, arg InsertWorkflowEn
 	err := row.Scan(
 		&i.ID,
 		&i.Definition,
+		&i.Version,
 		&i.Status,
 		&i.Attempts,
 		&i.NextRunAt,
@@ -151,6 +208,7 @@ func (q *Queries) InsertWorkflowEntity(ctx context.Context, arg InsertWorkflowEn
 		&i.LeaseToken,
 		&i.LeaseUntil,
 		&i.FinishedAt,
+		&i.CancelledAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -160,9 +218,10 @@ func (q *Queries) InsertWorkflowEntity(ctx context.Context, arg InsertWorkflowEn
 const leaseDueWorkflowEntities = `-- name: LeaseDueWorkflowEntities :many
 WITH due AS (
     SELECT id FROM workflow_entities
-    WHERE definition = ANY($2::text[])
+    WHERE (definition || ':' || version) = ANY($2::text[])
       AND next_run_at <= NOW()
       AND (lease_until IS NULL OR lease_until < NOW())
+      AND cancelled_at IS NULL
     ORDER BY next_run_at, id
     LIMIT $3::integer
     FOR UPDATE SKIP LOCKED
@@ -173,25 +232,26 @@ SET lease_token = gen_random_uuid(),
     updated_at = NOW()
 FROM due
 WHERE w.id = due.id
-RETURNING w.id, w.definition, w.lease_token
+RETURNING w.id, w.definition, w.version, w.lease_token
 `
 
 type LeaseDueWorkflowEntitiesParams struct {
-	TtlMs       int64
-	Definitions []string
-	Batch       int32
+	TtlMs int64
+	Keys  []string
+	Batch int32
 }
 
 type LeaseDueWorkflowEntitiesRow struct {
 	ID         string
 	Definition string
+	Version    int32
 	LeaseToken pgtype.UUID
 }
 
 // Leases up to batch due rows of the definitions to this run: due (next_run_at has come), and not held by a live
 // lease. SKIP LOCKED keeps two drivers from waiting on, or taking, the same row.
 func (q *Queries) LeaseDueWorkflowEntities(ctx context.Context, arg LeaseDueWorkflowEntitiesParams) ([]LeaseDueWorkflowEntitiesRow, error) {
-	rows, err := q.db.Query(ctx, leaseDueWorkflowEntities, arg.TtlMs, arg.Definitions, arg.Batch)
+	rows, err := q.db.Query(ctx, leaseDueWorkflowEntities, arg.TtlMs, arg.Keys, arg.Batch)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +259,12 @@ func (q *Queries) LeaseDueWorkflowEntities(ctx context.Context, arg LeaseDueWork
 	items := []LeaseDueWorkflowEntitiesRow{}
 	for rows.Next() {
 		var i LeaseDueWorkflowEntitiesRow
-		if err := rows.Scan(&i.ID, &i.Definition, &i.LeaseToken); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.Definition,
+			&i.Version,
+			&i.LeaseToken,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -218,7 +283,8 @@ SET lease_token = gen_random_uuid(),
 WHERE id = $2::text
   AND (lease_until IS NULL OR lease_until < NOW())
   AND (next_run_at IS NULL OR next_run_at <= NOW())
-RETURNING id, definition, lease_token
+  AND cancelled_at IS NULL
+RETURNING id, definition, version, lease_token
 `
 
 type LeaseWorkflowEntityParams struct {
@@ -229,6 +295,7 @@ type LeaseWorkflowEntityParams struct {
 type LeaseWorkflowEntityRow struct {
 	ID         string
 	Definition string
+	Version    int32
 	LeaseToken pgtype.UUID
 }
 
@@ -237,7 +304,12 @@ type LeaseWorkflowEntityRow struct {
 func (q *Queries) LeaseWorkflowEntity(ctx context.Context, arg LeaseWorkflowEntityParams) (LeaseWorkflowEntityRow, error) {
 	row := q.db.QueryRow(ctx, leaseWorkflowEntity, arg.TtlMs, arg.ID)
 	var i LeaseWorkflowEntityRow
-	err := row.Scan(&i.ID, &i.Definition, &i.LeaseToken)
+	err := row.Scan(
+		&i.ID,
+		&i.Definition,
+		&i.Version,
+		&i.LeaseToken,
+	)
 	return i, err
 }
 
@@ -261,27 +333,34 @@ func (q *Queries) LockLeasedWorkflowEntity(ctx context.Context, arg LockLeasedWo
 }
 
 const lockWorkflowEntity = `-- name: LockWorkflowEntity :one
-SELECT id, definition, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, created_at, updated_at FROM workflow_entities
-WHERE id = $1::text AND definition = $2::text
-  AND (lease_token = $3::uuid
-       OR ($3::uuid IS NULL AND (lease_until IS NULL OR lease_until < NOW())))
+SELECT id, definition, version, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, cancelled_at, created_at, updated_at FROM workflow_entities
+WHERE id = $1::text AND definition = $2::text AND version = $3::integer
+  AND (lease_token = $4::uuid
+       OR ($4::uuid IS NULL AND (lease_until IS NULL OR lease_until < NOW())))
 FOR UPDATE
 `
 
 type LockWorkflowEntityParams struct {
 	ID         string
 	Definition string
+	Version    int32
 	LeaseToken pgtype.UUID
 }
 
 // Locks the row for one step, if the caller may move it: the holder of its lease, or, with no lease token,
 // anyone while no lease is live. No row is a conflict.
 func (q *Queries) LockWorkflowEntity(ctx context.Context, arg LockWorkflowEntityParams) (WorkflowEntity, error) {
-	row := q.db.QueryRow(ctx, lockWorkflowEntity, arg.ID, arg.Definition, arg.LeaseToken)
+	row := q.db.QueryRow(ctx, lockWorkflowEntity,
+		arg.ID,
+		arg.Definition,
+		arg.Version,
+		arg.LeaseToken,
+	)
 	var i WorkflowEntity
 	err := row.Scan(
 		&i.ID,
 		&i.Definition,
+		&i.Version,
 		&i.Status,
 		&i.Attempts,
 		&i.NextRunAt,
@@ -291,6 +370,7 @@ func (q *Queries) LockWorkflowEntity(ctx context.Context, arg LockWorkflowEntity
 		&i.LeaseToken,
 		&i.LeaseUntil,
 		&i.FinishedAt,
+		&i.CancelledAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -320,7 +400,7 @@ SET status = $1::text,
     finished_at = CASE WHEN $6::boolean THEN NOW() END,
     updated_at = NOW()
 WHERE id = $7::text
-RETURNING id, definition, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, created_at, updated_at
+RETURNING id, definition, version, status, attempts, next_run_at, cause, payload, parent_id, lease_token, lease_until, finished_at, cancelled_at, created_at, updated_at
 `
 
 type MoveWorkflowEntityParams struct {
@@ -349,6 +429,7 @@ func (q *Queries) MoveWorkflowEntity(ctx context.Context, arg MoveWorkflowEntity
 	err := row.Scan(
 		&i.ID,
 		&i.Definition,
+		&i.Version,
 		&i.Status,
 		&i.Attempts,
 		&i.NextRunAt,
@@ -358,6 +439,7 @@ func (q *Queries) MoveWorkflowEntity(ctx context.Context, arg MoveWorkflowEntity
 		&i.LeaseToken,
 		&i.LeaseUntil,
 		&i.FinishedAt,
+		&i.CancelledAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -367,14 +449,15 @@ func (q *Queries) MoveWorkflowEntity(ctx context.Context, arg MoveWorkflowEntity
 const nextWorkflowDue = `-- name: NextWorkflowDue :one
 SELECT (EXTRACT(EPOCH FROM (GREATEST(next_run_at, lease_until) - NOW())) * 1000)::bigint AS wait_ms
 FROM workflow_entities
-WHERE definition = ANY($1::text[]) AND next_run_at IS NOT NULL
+WHERE (definition || ':' || version) = ANY($1::text[])
+  AND next_run_at IS NOT NULL
 ORDER BY GREATEST(next_run_at, lease_until)
 LIMIT 1
 `
 
 // Milliseconds until the next row of the definitions is to run (or its lease runs out), from the database's clock.
-func (q *Queries) NextWorkflowDue(ctx context.Context, definitions []string) (int64, error) {
-	row := q.db.QueryRow(ctx, nextWorkflowDue, definitions)
+func (q *Queries) NextWorkflowDue(ctx context.Context, keys []string) (int64, error) {
+	row := q.db.QueryRow(ctx, nextWorkflowDue, keys)
 	var wait_ms int64
 	err := row.Scan(&wait_ms)
 	return wait_ms, err
@@ -384,7 +467,8 @@ const releaseWorkflowEntity = `-- name: ReleaseWorkflowEntity :execrows
 UPDATE workflow_entities
 SET lease_token = NULL,
     lease_until = NULL,
-    next_run_at = NOW() + $1::bigint * INTERVAL '1 millisecond',
+    -- A cancelled entity is not to run again, whatever its last run asked for.
+    next_run_at = CASE WHEN cancelled_at IS NULL THEN NOW() + $1::bigint * INTERVAL '1 millisecond' END,
     updated_at = NOW()
 WHERE id = $2::text AND lease_token = $3::uuid
 `

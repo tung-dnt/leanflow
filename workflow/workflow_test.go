@@ -20,16 +20,17 @@ type (
 	transition = workflow.Transition[*item, *tx]
 )
 
-// item is the entity of the tests: a status, how many attempts have been counted on it, what was done to it, and what
-// the commits of its transitions wrote.
+// item is the entity of the tests: a status, how many attempts have been counted on it, what was done to it, what
+// the commits of its transitions wrote, and whether it was cancelled.
 type item struct {
-	ID       string
-	Status   state
-	Attempts int
-	Flag     string
-	Trail    []string
-	Failure  error
-	Commits  []string
+	ID        string
+	Status    state
+	Attempts  int
+	Flag      string
+	Trail     []string
+	Failure   error
+	Commits   []string
+	Cancelled bool
 }
 
 // tx is what a Commit writes through: a copy of the row that the store keeps only if the whole transaction commits.
@@ -130,6 +131,9 @@ func (s *memStore) Transition(_ context.Context, e *item, from, to state, commit
 		return nil, s.updateErr
 	}
 	r := s.rows[e.ID]
+	if r.Cancelled {
+		return nil, workflow.ErrCancelled
+	}
 	if r.Status != from {
 		return nil, workflow.ErrConflict
 	}
@@ -158,6 +162,9 @@ func (s *memStore) Claim(_ context.Context, e *item) (*item, error) {
 		return nil, s.claimErr
 	}
 	r := s.rows[e.ID]
+	if r.Cancelled {
+		return nil, workflow.ErrCancelled
+	}
 	if r.Status != e.Status {
 		return nil, workflow.ErrConflict
 	}
@@ -176,9 +183,20 @@ func (*memStore) WithCause(e *item, cause error) *item {
 	return &failing
 }
 
-func (s *memStore) Status(e *item) state { return e.Status }
-func (s *memStore) ID(e *item) string    { return e.ID }
-func (s *memStore) Attempts(e *item) int { return e.Attempts }
+func (s *memStore) Status(e *item) state   { return e.Status }
+func (s *memStore) ID(e *item) string      { return e.ID }
+func (s *memStore) Attempts(e *item) int   { return e.Attempts }
+func (s *memStore) Cancelled(e *item) bool { return e.Cancelled }
+
+// cancel cancels the entity, as a Canceller's own cancel would, from outside the run.
+func (s *memStore) cancel(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	r := s.rows[id]
+	r.Cancelled = true
+	s.rows[id] = r
+}
 
 var errNotFound = errors.New("no such item")
 

@@ -20,12 +20,12 @@ import (
 	workflow "github.com/tung-dnt/leanflow/workflow"
 )
 
-// data is the payload of the entities of the database tests.
 // state is a state of the test workflows.
 type state = workflow.State
 
 var errBoom = errors.New("boom")
 
+// data is the payload of the entities of the database tests.
 type data struct {
 	Title string         `json:"title"`
 	Tags  []string       `json:"tags,omitempty"`
@@ -573,7 +573,7 @@ func TestTransition__ACallerWithoutALeaseIsRefusedWhileARunHoldsTheEntity(t *tes
 	f.start(t, id)
 	e, err := f.store.Load(ctx, id)
 	require.NoError(t, err)
-	held, err := q.LeaseDueWorkflowEntities(ctx, db.LeaseDueWorkflowEntitiesParams{TtlMs: 60_000, Definitions: []string{f.def.Name}, Batch: 5})
+	held, err := q.LeaseDueWorkflowEntities(ctx, db.LeaseDueWorkflowEntitiesParams{TtlMs: 60_000, Keys: []string{f.def.Name + ":0"}, Batch: 5})
 	require.NoError(t, err)
 	require.Len(t, held, 1)
 	before := rowOf(t, f.def.Name, id)

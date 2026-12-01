@@ -11,17 +11,19 @@ import (
 )
 
 type WorkflowEntity struct {
-	ID         string
-	Definition string
-	Status     string
-	Attempts   int32
-	NextRunAt  pgtype.Timestamptz
-	Cause      string
-	Payload    []byte
-	ParentID   pgtype.Text
-	LeaseToken pgtype.UUID
-	LeaseUntil pgtype.Timestamptz
-	FinishedAt pgtype.Timestamptz
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	ID          string
+	Definition  string
+	Version     int32
+	Status      string
+	Attempts    int32
+	NextRunAt   pgtype.Timestamptz
+	Cause       string
+	Payload     []byte
+	ParentID    pgtype.Text
+	LeaseToken  pgtype.UUID
+	LeaseUntil  pgtype.Timestamptz
+	FinishedAt  pgtype.Timestamptz
+	CancelledAt pgtype.Timestamptz
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }

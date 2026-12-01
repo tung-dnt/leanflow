@@ -295,7 +295,7 @@ func TestRunNow__AnEntityThatAnotherRunHoldsIsYieldedToItAndLeasedToNoOneElse(t 
 	assert.Equal(t, state("queued"), res.State)
 	assert.Equal(t, workflow.Waiting, res.Outcome)
 	assert.Positive(t, res.RetryAfter, "it says how long the lease that it is refused for still has to run")
-	taken, err := q.LeaseDueWorkflowEntities(ctx, db.LeaseDueWorkflowEntitiesParams{TtlMs: 1000, Definitions: []string{f.def.Name}, Batch: 5})
+	taken, err := q.LeaseDueWorkflowEntities(ctx, db.LeaseDueWorkflowEntitiesParams{TtlMs: 1000, Keys: []string{f.def.Name + ":0"}, Batch: 5})
 	require.NoError(t, err)
 	assert.Empty(t, taken, "the scan that every driver runs does not lease an entity that is due and held")
 
@@ -617,7 +617,7 @@ func TestDriver__AnEntityHeldByACrashedRunResumesFromItsStoredStatusWhenTheLease
 	assert.Equal(t, []string{"start", "one"}, writesOf(t, id), "step two wrote nothing")
 
 	// The run held the entity when it crashed: it leased it, and nothing releases the lease.
-	held, err := q.LeaseDueWorkflowEntities(ctx, db.LeaseDueWorkflowEntitiesParams{TtlMs: 1500, Definitions: []string{f.def.Name}, Batch: 5})
+	held, err := q.LeaseDueWorkflowEntities(ctx, db.LeaseDueWorkflowEntitiesParams{TtlMs: 1500, Keys: []string{f.def.Name + ":0"}, Batch: 5})
 	require.NoError(t, err)
 	require.Len(t, held, 1)
 	leaseUntil := rowOf(t, f.def.Name, id).LeaseUntil

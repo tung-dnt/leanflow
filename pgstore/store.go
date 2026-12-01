@@ -33,19 +33,22 @@ var ErrNotFound = errors.New("no such entity")
 // ID is the key of the entity, and is unique across every workflow. ParentID is the entity that started this one as
 // one of its children, and is "" for an entity that is no one's child; the Store reads it, and Start does not write
 // it (StartChildren gives a child its parent). Cause is why the entity failed, and is set only on the way to the
-// failed state.
+// failed state. Cancelled is set by Store.Cancel, and the Store reads it.
 type Instance[P any] struct {
-	ID       string
-	ParentID string
-	Status   workflow.State
-	Attempts int
-	Cause    string
-	Payload  P
+	ID        string
+	ParentID  string
+	Status    workflow.State
+	Attempts  int
+	Cause     string
+	Cancelled bool
+	Payload   P
 }
 
-// Store keeps the entities of one definition, as Instances with a payload of type P, in the table workflow_entities
-// that every definition shares. It is the definition's Entity, and a CauseSetter, so that the cause of a Fail is kept
-// with the entity that failed.
+// Store keeps the entities of one version of a definition, as Instances with a payload of type P, in the table
+// workflow_entities that every definition shares. It is the definition's Entity, a CauseSetter, so that the cause of a
+// Fail is kept with the entity that failed, and a Canceller. An entity is stamped with the definition's version when it
+// is started, and only the Store of that version loads and moves it: the Store of another version finds no such
+// entity.
 //
 // A step is one transaction: the lock on the entity's row, the check of its status, the step's Commit and the write of
 // the new status. The lease of the run is taken from the context, where the Driver puts it: a step that carries the
@@ -60,6 +63,7 @@ type Store[P any] struct {
 	pool          *pgxpool.Pool
 	q             *db.Queries
 	name          string
+	version       int32
 	initial       workflow.State
 	idles, finals map[workflow.State]struct{}
 	failed        workflow.State
@@ -69,17 +73,22 @@ type Store[P any] struct {
 var (
 	_ workflow.Entity[*Instance[struct{}], pgx.Tx] = (*Store[struct{}])(nil)
 	_ workflow.CauseSetter[*Instance[struct{}]]    = (*Store[struct{}])(nil)
+	_ workflow.Canceller[*Instance[struct{}]]      = (*Store[struct{}])(nil)
 )
 
-// NewStore builds the Store of def on pool. It reads the definition's name, the state its initial transition goes to
-// and that transition's Commit (for the children that StartChildren starts), its idle and final states and its failed
-// one. A pool that is nil, a definition with no name and one with no initial transition are ErrInvalidDefinition.
+// NewStore builds the Store of def on pool. It reads the definition's name and version, the state its initial
+// transition goes to and that transition's Commit (for the children that StartChildren starts), its idle and final
+// states and its failed one. A pool that is nil, a definition with no name, a negative version and a definition with no
+// initial transition are ErrInvalidDefinition.
 func NewStore[P any](pool *pgxpool.Pool, def workflow.Definition[*Instance[P], pgx.Tx]) (*Store[P], error) {
 	if pool == nil {
 		return nil, fmt.Errorf("%w: no connection pool", workflow.ErrInvalidDefinition)
 	}
 	if def.Name == "" {
 		return nil, fmt.Errorf("%w: no name", workflow.ErrInvalidDefinition)
+	}
+	if def.Version < 0 || def.Version > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: %s: version %d is out of range", workflow.ErrInvalidDefinition, def.Name, def.Version)
 	}
 	i := slices.IndexFunc(def.Transitions, func(t workflow.Transition[*Instance[P], pgx.Tx]) bool { return t.From == "" })
 	if i < 0 {
@@ -90,6 +99,7 @@ func NewStore[P any](pool *pgxpool.Pool, def workflow.Definition[*Instance[P], p
 		pool:          pool,
 		q:             db.New(pool),
 		name:          def.Name,
+		version:       int32(def.Version),
 		initial:       def.Transitions[i].To,
 		idles:         make(map[workflow.State]struct{}, len(def.Idles)),
 		finals:        make(map[workflow.State]struct{}, len(def.Finals)+1),
@@ -192,11 +202,12 @@ func (s *Store[P]) due(state workflow.State) bool {
 // instance is the entity of a row, with its payload decoded.
 func (s *Store[P]) instance(row db.WorkflowEntity) (*Instance[P], error) {
 	e := &Instance[P]{
-		ID:       row.ID,
-		ParentID: row.ParentID.String,
-		Status:   workflow.State(row.Status),
-		Attempts: int(row.Attempts),
-		Cause:    row.Cause,
+		ID:        row.ID,
+		ParentID:  row.ParentID.String,
+		Status:    workflow.State(row.Status),
+		Attempts:  int(row.Attempts),
+		Cause:     row.Cause,
+		Cancelled: row.CancelledAt.Valid,
 	}
 	if err := json.Unmarshal(row.Payload, &e.Payload); err != nil {
 		return nil, fmt.Errorf("decode the payload of %s %q: %w", s.name, row.ID, err)
@@ -205,10 +216,10 @@ func (s *Store[P]) instance(row db.WorkflowEntity) (*Instance[P], error) {
 	return e, nil
 }
 
-// Load reads the entity. An entity that does not exist, or that belongs to another workflow, is an error that wraps
-// ErrNotFound.
+// Load reads the entity. An entity that does not exist, or that belongs to another workflow or another version of
+// this one, is an error that wraps ErrNotFound.
 func (s *Store[P]) Load(ctx context.Context, id string) (*Instance[P], error) {
-	row, err := s.q.GetWorkflowEntity(ctx, db.GetWorkflowEntityParams{ID: id, Definition: s.name})
+	row, err := s.q.GetWorkflowEntity(ctx, db.GetWorkflowEntityParams{ID: id, Definition: s.name, Version: s.version})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %s %q", ErrNotFound, s.name, id)
 	}
@@ -231,7 +242,7 @@ func (s *Store[P]) Insert(ctx context.Context, e *Instance[P], commit func(pgx.T
 	inserted := false
 	err = inTx(ctx, s.pool, func(tx pgx.Tx) error {
 		_, err := s.q.WithTx(tx).InsertWorkflowEntity(ctx, db.InsertWorkflowEntityParams{
-			ID: e.ID, Definition: s.name, Status: string(s.initial), Payload: payload, Due: s.due(s.initial),
+			ID: e.ID, Definition: s.name, Version: s.version, Status: string(s.initial), Payload: payload, Due: s.due(s.initial),
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil // it exists: there is nothing to commit with
@@ -270,7 +281,7 @@ func (s *Store[P]) StartChildren(ctx context.Context, tx pgx.Tx, parentID string
 			return fmt.Errorf("encode the payload of %s %q, a child of %q: %w", s.name, child.ID, parentID, err)
 		}
 		_, err = q.InsertWorkflowEntity(ctx, db.InsertWorkflowEntityParams{
-			ID: child.ID, Definition: s.name, Status: string(s.initial), Payload: payload,
+			ID: child.ID, Definition: s.name, Version: s.version, Status: string(s.initial), Payload: payload,
 			ParentID: pgtype.Text{String: parentID, Valid: true}, Due: s.due(s.initial),
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -293,8 +304,9 @@ func (s *Store[P]) StartChildren(ctx context.Context, tx pgx.Tx, parentID string
 
 // Transition moves the entity from one state to another, in one transaction: it locks the entity's row, and reports
 // ErrConflict if the caller may not move it (it is held by another run's lease, or does not exist) or is no longer in
-// from; it runs commit, and an error of commit rolls everything back; it writes the new status, with the payload of e;
-// and, if to is final and the entity is a child, it wakes the parent when no sibling is left unfinished.
+// from, and ErrCancelled if it was cancelled; it runs commit, and an error of commit rolls everything back; it writes the
+// new status, with the payload of e; and, if to is final and the entity is a child, it wakes the parent when no sibling
+// is left unfinished.
 //
 // The attempts are reset by the move, except into the failed state, which keeps those of e, with its cause. The
 // entity is due again at once unless to is idle or final. It is returned as stored.
@@ -314,12 +326,15 @@ func (s *Store[P]) Transition(ctx context.Context, e *Instance[P], from, to work
 	var moved db.WorkflowEntity
 	err = inTx(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
-		row, err := q.LockWorkflowEntity(ctx, db.LockWorkflowEntityParams{ID: e.ID, Definition: s.name, LeaseToken: leaseOf(ctx)})
+		row, err := q.LockWorkflowEntity(ctx, db.LockWorkflowEntityParams{ID: e.ID, Definition: s.name, Version: s.version, LeaseToken: leaseOf(ctx)})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("%w: %s %q is held by the lease of another run, or does not exist", workflow.ErrConflict, s.name, e.ID)
 		}
 		if err != nil {
 			return fmt.Errorf("lock %s %q: %w", s.name, e.ID, err)
+		}
+		if row.CancelledAt.Valid {
+			return fmt.Errorf("%w: %s %q", workflow.ErrCancelled, s.name, e.ID)
 		}
 		if workflow.State(row.Status) != from {
 			return fmt.Errorf("%w: %s %q is in %q, not in %q", workflow.ErrConflict, s.name, e.ID, row.Status, from)
@@ -356,10 +371,11 @@ func (s *Store[P]) Transition(ctx context.Context, e *Instance[P], from, to work
 }
 
 // Claim counts an attempt on the entity, if it is still in the status that e has and the caller may move it (see
-// Transition), and returns it as stored. An entity that is not as e saw it is ErrConflict.
+// Transition), and returns it as stored. An entity that is not as e saw it is ErrConflict, and one that was cancelled
+// ErrCancelled.
 func (s *Store[P]) Claim(ctx context.Context, e *Instance[P]) (*Instance[P], error) {
 	row, err := s.q.ClaimWorkflowEntity(ctx, db.ClaimWorkflowEntityParams{
-		ID: e.ID, Definition: s.name, Status: string(e.Status), LeaseToken: leaseOf(ctx),
+		ID: e.ID, Definition: s.name, Version: s.version, Status: string(e.Status), LeaseToken: leaseOf(ctx),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %s %q is not in %q for this run", workflow.ErrConflict, s.name, e.ID, e.Status)
@@ -367,9 +383,50 @@ func (s *Store[P]) Claim(ctx context.Context, e *Instance[P]) (*Instance[P], err
 	if err != nil {
 		return nil, fmt.Errorf("claim %s %q: %w", s.name, e.ID, err)
 	}
+	if row.CancelledAt.Valid {
+		return nil, fmt.Errorf("%w: %s %q", workflow.ErrCancelled, s.name, e.ID)
+	}
 
 	return s.instance(row)
 }
+
+// Cancel cancels the entity of this definition, of whatever version, unless it is finished: it stays in the state it
+// is in, the Driver runs it no more, and every later step of it is refused with ErrCancelled. A step that is running
+// when it lands is not written. A cancelled child counts as finished, so its parent's join does not wait for it.
+//
+// Cancelling an entity that is finished, or cancelled already, changes nothing. One that does not exist is ErrNotFound.
+func (s *Store[P]) Cancel(ctx context.Context, id string) error {
+	return inTx(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.q.WithTx(tx)
+		parent, err := q.CancelWorkflowEntity(ctx, db.CancelWorkflowEntityParams{ID: id, Definition: s.name})
+		if errors.Is(err, pgx.ErrNoRows) {
+			kind, err := q.GetWorkflowEntityVersion(ctx, id)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && kind.Definition != s.name) {
+				return fmt.Errorf("%w: %s %q", ErrNotFound, s.name, id)
+			}
+
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("cancel %s %q: %w", s.name, id, err)
+		}
+		if !parent.Valid {
+			return nil
+		}
+		// As in Transition: the parent is locked before its children are counted.
+		if err := q.LockWorkflowParent(ctx, parent.String); err != nil {
+			return fmt.Errorf("lock the parent of %s %q: %w", s.name, id, err)
+		}
+		if _, err := q.WakeFinishedWorkflowParent(ctx, parent.String); err != nil {
+			return fmt.Errorf("wake the parent of %s %q: %w", s.name, id, err)
+		}
+
+		return nil
+	})
+}
+
+// Cancelled reports whether e was cancelled.
+func (*Store[P]) Cancelled(e *Instance[P]) bool { return e.Cancelled }
 
 // WithCause returns a copy of e that carries the cause of a Fail, for the Commit of the transition to the failed state,
 // and for the Transition that records it.

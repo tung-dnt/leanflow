@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -100,9 +101,10 @@ func NewDriver(pool *pgxpool.Pool, cfg DriverConfig) (*Driver, error) {
 	return d, nil
 }
 
-// Register adds the workflow of o to the driver: the entities of its definition are the ones that the driver leases.
-// Every workflow is registered once, by its name, before Run: it is an error to register the same name twice, or to
-// register after Run has started.
+// Register adds the workflow of o to the driver: the entities of its definition, of its version, are the ones that the
+// driver leases. Every version of a workflow is registered once, before Run: it is an error to register the same name
+// and version twice, or to register after Run has started. An entity of a version that is not registered is left as it
+// is: register every version that still has entities that are not finished.
 func Register[P any](d *Driver, o *workflow.Orchestrator[*Instance[P], pgx.Tx]) error {
 	if d == nil {
 		return errors.New("workflow driver: register: no driver")
@@ -110,32 +112,39 @@ func Register[P any](d *Driver, o *workflow.Orchestrator[*Instance[P], pgx.Tx]) 
 	if o == nil {
 		return fmt.Errorf("%w: no workflow to register", workflow.ErrInvalidDefinition)
 	}
+	if o.Version() > math.MaxInt32 {
+		return fmt.Errorf("%w: %s: version %d is out of range", workflow.ErrInvalidDefinition, o.Name(), o.Version())
+	}
+	key := keyOf(o.Name(), int32(o.Version()))
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	if d.started {
-		return fmt.Errorf("workflow driver: register %q: the driver has started, and every workflow is registered before that", o.Name())
+		return fmt.Errorf("workflow driver: register %q: the driver has started, and every workflow is registered before that", key)
 	}
-	if _, ok := d.runners[o.Name()]; ok {
-		return fmt.Errorf("%w: %q is registered already", workflow.ErrInvalidDefinition, o.Name())
+	if _, ok := d.runners[key]; ok {
+		return fmt.Errorf("%w: %q is registered already", workflow.ErrInvalidDefinition, key)
 	}
-	d.runners[o.Name()] = runner{run: o.Run, advance: o.Advance, joins: o.Joins()}
+	d.runners[key] = runner{run: o.Run, advance: o.Advance, joins: o.Joins()}
 
 	return nil
 }
 
-// lookup is the registered workflow with the name.
-func (d *Driver) lookup(name string) (runner, bool) {
+// keyOf is the key of a version of a definition, as the driver's queries match it: name:version.
+func keyOf(name string, version int32) string { return name + ":" + strconv.Itoa(int(version)) }
+
+// lookup is the registered workflow of the version of the definition.
+func (d *Driver) lookup(name string, version int32) (runner, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	r, ok := d.runners[name]
+	r, ok := d.runners[keyOf(name, version)]
 
 	return r, ok
 }
 
-// registered are the names of the registered workflows.
+// registered are the keys of the registered workflows.
 func (d *Driver) registered() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -167,10 +176,10 @@ func (d *Driver) work(ctx context.Context) time.Time {
 	// The lease of the database runs from its own clock, a moment after this one: a run that ends by this time ends
 	// before its lease does.
 	start := time.Now()
-	names := d.registered()
+	keys := d.registered()
 
 	leased, err := d.q.LeaseDueWorkflowEntities(ctx, db.LeaseDueWorkflowEntitiesParams{
-		TtlMs: d.cfg.LeaseTTL.Milliseconds(), Definitions: names, Batch: d.batch,
+		TtlMs: d.cfg.LeaseTTL.Milliseconds(), Keys: keys, Batch: d.batch,
 	})
 	if err != nil {
 		if ctx.Err() == nil {
@@ -195,17 +204,17 @@ func (d *Driver) work(ctx context.Context) time.Time {
 		d.report(ctx, l, res, err)
 	}
 
-	return d.nextPass(ctx, names, len(leased))
+	return d.nextPass(ctx, keys, len(leased))
 }
 
 // nextPass is when the next scan is due: at once if the batch was full, otherwise when the next entity is, but never
 // later than PollInterval.
-func (d *Driver) nextPass(ctx context.Context, names []string, leased int) time.Time {
+func (d *Driver) nextPass(ctx context.Context, keys []string, leased int) time.Time {
 	if leased >= d.cfg.Batch {
 		return time.Now()
 	}
 
-	wait, err := d.q.NextWorkflowDue(ctx, names)
+	wait, err := d.q.NextWorkflowDue(ctx, keys)
 	now := time.Now()
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -225,9 +234,10 @@ func (d *Driver) nextPass(ctx context.Context, names []string, leased int) time.
 // not run by this call and by the driver, or by another process, at once. It runs the entity until it rests, is
 // final, or a step fails, as a run of the driver does, and returns what that run reports.
 //
-// It runs nothing, and says why, for an entity that is not there (ErrNotFound), one that a run holds (ErrYield, with the
-// time that the lease has left as RetryAfter), and one that is not due yet (ErrNotDue, with the time that it has to
-// wait). An entity of a workflow that is not registered with this driver is released as it was, and is an error.
+// It runs nothing, and says why, for an entity that is not there (ErrNotFound), one that was cancelled (Cancelled, with
+// ErrCancelled), one that a run holds (ErrYield, with the time that the lease has left as RetryAfter), and one that is
+// not due yet (ErrNotDue, with the time that it has to wait). An entity of a workflow, or a version, that is not
+// registered with this driver is released as it was, and is an error.
 //
 // A request that cannot finish the entity (its context is cancelled, or the lease allows it no more time) leaves it
 // due at once, and the driver takes it on. The entities that the run made due, children and the next steps of others,
@@ -250,6 +260,31 @@ func (d *Driver) RunNow(ctx context.Context, id string) (workflow.Result, error)
 	return res, err
 }
 
+// Advance takes the entity out of the idle state it waits in, to the state to, as Orchestrator.Advance does, with the
+// registered workflow of the entity's own definition and version, so that the caller need not know which version
+// started it. An entity that does not exist is ErrNotFound, and one of a version that is not registered an error. It
+// wakes the driver for what the move made due.
+func (d *Driver) Advance(ctx context.Context, id string, to workflow.State, payload any) (workflow.Result, error) {
+	kind, err := d.q.GetWorkflowEntityVersion(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return workflow.Result{}, fmt.Errorf("%w: %q", ErrNotFound, id)
+	}
+	if err != nil {
+		return workflow.Result{}, fmt.Errorf("workflow driver: look up %q: %w", id, err)
+	}
+	r, ok := d.lookup(kind.Definition, kind.Version)
+	if !ok {
+		return workflow.Result{}, fmt.Errorf("%w: %q is an entity of %q, which is not registered with this driver", workflow.ErrInvalidDefinition, id, keyOf(kind.Definition, kind.Version))
+	}
+
+	res, err := r.advance(ctx, id, to, payload)
+	if err == nil {
+		d.Wake()
+	}
+
+	return res, err
+}
+
 // notLeased says why an entity could not be leased to RunNow.
 func (d *Driver) notLeased(ctx context.Context, id string) (workflow.Result, error) {
 	why, err := d.q.GetWorkflowLease(ctx, id)
@@ -262,6 +297,8 @@ func (d *Driver) notLeased(ctx context.Context, id string) (workflow.Result, err
 
 	waiting := workflow.Result{State: workflow.State(why.Status), Outcome: workflow.Waiting}
 	switch {
+	case why.Cancelled:
+		return workflow.Result{State: workflow.State(why.Status), Outcome: workflow.Cancelled}, fmt.Errorf("%w: %q", workflow.ErrCancelled, id)
 	case why.LeasedMs > 0:
 		waiting.RetryAfter = time.Duration(why.LeasedMs) * time.Millisecond
 
@@ -283,11 +320,11 @@ func (d *Driver) notLeased(ctx context.Context, id string) (workflow.Result, err
 // there, under the same lease: the check that its children are final and the release of the lease are one step under
 // the lock of its row, so that a child that finishes meanwhile either is seen, or wakes the parent after the release.
 func (d *Driver) runLeased(ctx context.Context, l lease, start time.Time) (workflow.Result, error) {
-	r, ok := d.lookup(l.Definition)
+	r, ok := d.lookup(l.Definition, l.Version)
 	if !ok {
 		d.releaseUnrun(ctx, l)
 
-		return workflow.Result{}, fmt.Errorf("%w: %q is an entity of %q, which is not registered with this driver", workflow.ErrInvalidDefinition, l.ID, l.Definition)
+		return workflow.Result{}, fmt.Errorf("%w: %q is an entity of %q, which is not registered with this driver", workflow.ErrInvalidDefinition, l.ID, keyOf(l.Definition, l.Version))
 	}
 
 	ctx = withLease(ctx, l.LeaseToken)
@@ -365,6 +402,7 @@ func (d *Driver) settle(ctx context.Context, l lease, r runner, res workflow.Res
 // something makes it due, from what the run said:
 //
 //   - a run with no error leaves the entity at rest;
+//   - a cancelled entity rests for good;
 //   - a run that was stopped, by its context or its lease running short, or by the limit of transitions, is not over:
 //     the entity is due at once, and the work that it is in the middle of goes on;
 //   - a run that is to be retried waits as long as the run advised, which is what Retry and Yield say;
@@ -372,7 +410,7 @@ func (d *Driver) settle(ctx context.Context, l lease, r runner, res workflow.Res
 //   - any other error gave no advice, and the entity waits the Backoff of the driver.
 func (d *Driver) after(res workflow.Result, err error) pgtype.Int8 {
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, workflow.ErrCancelled):
 		return pgtype.Int8{}
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, workflow.ErrTransitionLimit):
 		return milliseconds(0)
@@ -415,9 +453,9 @@ func (d *Driver) releaseUnrun(ctx context.Context, l lease) {
 	}
 }
 
-// report logs the error of a run, with what the run says of the entity.
+// report logs the error of a run, with what the run says of the entity. A cancel is no error of the run.
 func (*Driver) report(ctx context.Context, l lease, res workflow.Result, err error) {
-	if err == nil {
+	if err == nil || errors.Is(err, workflow.ErrCancelled) {
 		return
 	}
 

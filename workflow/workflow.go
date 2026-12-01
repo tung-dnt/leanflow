@@ -70,6 +70,12 @@ type RetryPolicy struct {
 // failure of Do leads to. CountsAttempt has the orchestrator call Entity.Claim,
 // which counts an attempt on the entity, before Do runs.
 //
+// Timeout, if positive, bounds Do: its context ends after Timeout, and a Do that
+// is still running then, or that returns after it, fails with ErrHandlerTimeout,
+// a failure like any other for OnError to decide. Go cannot stop a function, so a
+// Do that ignores its context runs on; the timeout decides only what the attempt
+// counts as. Zero is no timeout.
+//
 // A transition that only OnError takes (a Fail or a Move) is declared like any
 // other, with Never as its guard so that Run and Advance leave it alone. Its Do
 // and CountsAttempt are not used: a decision has no work to do and counts nothing.
@@ -80,6 +86,7 @@ type Transition[E, Tx any] struct {
 	Commit        func(ctx context.Context, tx Tx, e E) error
 	Retry         RetryPolicy
 	CountsAttempt bool
+	Timeout       time.Duration
 }
 
 // Never is the guard of a transition that only OnError takes: Run and Advance
@@ -103,8 +110,14 @@ func Never[E any](E) bool { return false }
 // an entity with no children). The key must be an idle state and a transition
 // from it to the value must be declared: Advance takes it, with a nil payload,
 // so it has the Do, the Commit and the guard of any other.
+//
+// Version tells definitions of one Name apart. An Entity that keeps versions
+// stamps an entity with the version of the definition that started it, and runs
+// it with that definition only, so that a change to a workflow leaves the entities
+// already in it on the definition they started with. Zero is the first version.
 type Definition[E, Tx any] struct {
 	Name          string
+	Version       int
 	Idles, Finals []State
 	Failed        State
 	Transitions   []Transition[E, Tx]
@@ -194,6 +207,15 @@ type CauseSetter[E any] interface {
 	WithCause(e E, cause error) E
 }
 
+// Canceller is what an Entity that can be cancelled also implements. Cancelled
+// reports whether e was cancelled: the orchestrator then takes it no further, and
+// returns Cancelled with ErrCancelled. The Entity refuses to Claim or Transition
+// a cancelled entity with ErrCancelled, so a cancel that lands while a Do runs
+// keeps that step from being written.
+type Canceller[E any] interface {
+	Cancelled(e E) bool
+}
+
 // Outcome is where a Run, a Start or an Advance stopped.
 type Outcome int
 
@@ -210,6 +232,8 @@ const (
 	Advanced
 	// Existing means Start found the entity there already, and did nothing: State is the one it is in.
 	Existing
+	// Cancelled means the entity was cancelled: it stays in State, and nothing more is done to it.
+	Cancelled
 )
 
 // Result is what a Run reports. State is the state the entity was left in. After
@@ -235,6 +259,11 @@ var (
 	// ErrYield is in the error of a Run that left the entity to another run, by a Yield decision or because a
 	// failure could not be recorded for a conflict.
 	ErrYield = errors.New("the entity is being run by another process")
+	// ErrCancelled is in the error of a run whose entity was cancelled, and is what a Canceller Entity reports when
+	// asked to move a cancelled entity.
+	ErrCancelled = errors.New("the entity was cancelled")
+	// ErrHandlerTimeout is in the failure of a Do that ran past the Timeout of its transition.
+	ErrHandlerTimeout = errors.New("the transition ran past its timeout")
 )
 
 // unretriable marks an error that retrying cannot cure.
@@ -265,6 +294,7 @@ func IsUnretriable(err error) bool {
 // Orchestrator runs entities through a validated definition.
 type Orchestrator[E, Tx any] struct {
 	name    string
+	version int
 	failed  State
 	finals  map[State]struct{}
 	idles   map[State]struct{}
@@ -294,12 +324,16 @@ func New[E, Tx any](def Definition[E, Tx], store Entity[E, Tx]) (*Orchestrator[E
 	if def.Name == "" {
 		return nil, fmt.Errorf("%w: no name", ErrInvalidDefinition)
 	}
+	if def.Version < 0 {
+		return nil, fmt.Errorf("%w: %s: version %d is negative", ErrInvalidDefinition, def.Name, def.Version)
+	}
 	if def.Failed == "" {
 		return nil, fmt.Errorf("%w: %s has no failed state", ErrInvalidDefinition, def.Name)
 	}
 
 	o := &Orchestrator[E, Tx]{
 		name:    def.Name,
+		version: def.Version,
 		failed:  def.Failed,
 		finals:  make(map[State]struct{}, len(def.Finals)+1),
 		idles:   make(map[State]struct{}, len(def.Idles)),
@@ -324,6 +358,9 @@ func New[E, Tx any](def Definition[E, Tx], store Entity[E, Tx]) (*Orchestrator[E
 	for i, t := range def.Transitions {
 		if t.To == "" {
 			return nil, fmt.Errorf("%w: %s: transition %d has no target", ErrInvalidDefinition, def.Name, i)
+		}
+		if t.Timeout < 0 {
+			return nil, fmt.Errorf("%w: %s: transition %d has a negative timeout", ErrInvalidDefinition, def.Name, i)
 		}
 		if t.From == "" {
 			if initials++; initials > 1 {
@@ -365,6 +402,9 @@ func New[E, Tx any](def Definition[E, Tx], store Entity[E, Tx]) (*Orchestrator[E
 
 // Name is the name of the definition.
 func (o *Orchestrator[E, Tx]) Name() string { return o.name }
+
+// Version is the version of the definition.
+func (o *Orchestrator[E, Tx]) Version() int { return o.version }
 
 // Joins is a copy of the definition's joins: the idle state an entity waits in for its children, and the state it is
 // advanced to once they are all final.
@@ -445,6 +485,11 @@ func (o *Orchestrator[E, Tx]) Start(ctx context.Context, key string, e E) (Resul
 // decisionTimeout. An unknown kind is a Retry, with an error that says so. Errors
 // of Load and Transition are returned wrapped, so ErrConflict can be found with
 // errors.Is.
+//
+// A Do that runs past its transition's Timeout is a failure that wraps
+// ErrHandlerTimeout, decided as any other. An entity that was cancelled (its
+// Entity is a Canceller) is taken no further: Run returns Cancelled with an
+// error that wraps ErrCancelled, and asks OnError nothing.
 func (o *Orchestrator[E, Tx]) Run(ctx context.Context, id string) (Result, error) {
 	e, err := o.store.Load(ctx, id)
 	if err != nil {
@@ -534,6 +579,9 @@ func (o *Orchestrator[E, Tx]) Advance(ctx context.Context, id string, to State, 
 // entity as stored. advancing is for Advance, which does not carry on from a move
 // and returns a conflict of its Transition as it is.
 //
+// An entity that was cancelled, before the step or while it ran, ends the run with
+// Cancelled and ErrCancelled, and OnError is not asked: a cancel is no failure.
+//
 // The step is one span, workflow.transition, that names the workflow, the entity
 // and the two states, and ends with err: none when the entity was carried on, and
 // the failure that the run ends with when it was not.
@@ -545,9 +593,15 @@ func (o *Orchestrator[E, Tx]) perform(ctx context.Context, e E, t *Transition[E,
 	if err := ctx.Err(); err != nil {
 		return next, false, waiting, err
 	}
+	if c, ok := o.store.(Canceller[E]); ok && c.Cancelled(e) {
+		return next, false, Result{State: t.From, Outcome: Cancelled}, fmt.Errorf("%s: %q: %w", o.name, o.store.ID(e), ErrCancelled)
+	}
 
 	if t.CountsAttempt {
 		claimed, err := o.store.Claim(ctx, e)
+		if errors.Is(err, ErrCancelled) {
+			return next, false, Result{State: t.From, Outcome: Cancelled}, err
+		}
 		if err != nil {
 			return o.decide(ctx, e, t, err, !advancing)
 		}
@@ -558,7 +612,7 @@ func (o *Orchestrator[E, Tx]) perform(ctx context.Context, e E, t *Transition[E,
 		}
 	}
 	if t.Do != nil {
-		if err := t.Do(ctx, e, payload); err != nil {
+		if err := o.do(ctx, e, t, payload); err != nil {
 			return o.decide(ctx, e, t, err, !advancing)
 		}
 	}
@@ -569,6 +623,9 @@ func (o *Orchestrator[E, Tx]) perform(ctx context.Context, e E, t *Transition[E,
 	next, err = o.store.Transition(ctx, e, t.From, t.To, o.committer(ctx, e, t))
 	if err != nil {
 		err = fmt.Errorf("%s: moving %q from %q to %q: %w", o.name, o.store.ID(e), t.From, t.To, err)
+		if errors.Is(err, ErrCancelled) {
+			return next, false, Result{State: t.From, Outcome: Cancelled}, err
+		}
 		if advancing && errors.Is(err, ErrConflict) {
 			return next, false, Result{State: t.From}, err
 		}
@@ -577,6 +634,28 @@ func (o *Orchestrator[E, Tx]) perform(ctx context.Context, e E, t *Transition[E,
 	}
 
 	return next, true, Result{}, nil
+}
+
+// do runs t's Do under t's Timeout. The deadline wins: a Do that returns after it
+// failed with ErrHandlerTimeout, whatever it returned.
+func (o *Orchestrator[E, Tx]) do(ctx context.Context, e E, t *Transition[E, Tx], payload any) error {
+	if t.Timeout <= 0 {
+		return t.Do(ctx, e, payload)
+	}
+
+	timedOut := fmt.Errorf("%w: %s: %q from %q to %q after %s", ErrHandlerTimeout, o.name, o.store.ID(e), t.From, t.To, t.Timeout)
+	doCtx, cancel := context.WithTimeoutCause(ctx, t.Timeout, timedOut)
+	defer cancel()
+
+	err := t.Do(doCtx, e, payload)
+	if !errors.Is(context.Cause(doCtx), timedOut) {
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", timedOut, err)
+	}
+
+	return timedOut
 }
 
 // committer is the commit that the Entity runs for t in its transaction: t's Commit
@@ -660,6 +739,9 @@ func (o *Orchestrator[E, Tx]) decide(ctx context.Context, e E, t *Transition[E, 
 		}
 		if _, ferr := o.apply(ctx, failing, edge); ferr != nil {
 			both := errors.Join(cause, fmt.Errorf("%s: failing %q from %q: %w", o.name, id, t.From, ferr))
+			if errors.Is(ferr, ErrCancelled) {
+				return moved, false, Result{State: t.From, Outcome: Cancelled}, both
+			}
 			if errors.Is(ferr, ErrConflict) {
 				return moved, false, Result{State: t.From, Outcome: Waiting}, fmt.Errorf("%w: %w", ErrYield, both)
 			}
@@ -691,6 +773,9 @@ func (o *Orchestrator[E, Tx]) move(ctx context.Context, e E, t *Transition[E, Tx
 	moved, uerr := o.apply(ctx, e, edge)
 	if uerr != nil {
 		both := errors.Join(cause, fmt.Errorf("%s: moving %q from %q to %q: %w", o.name, id, t.From, d.To, uerr))
+		if errors.Is(uerr, ErrCancelled) {
+			return moved, false, Result{State: t.From, Outcome: Cancelled}, both
+		}
 		if errors.Is(uerr, ErrConflict) {
 			return moved, false, wait, fmt.Errorf("%w: %w", ErrYield, both)
 		}
