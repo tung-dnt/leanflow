@@ -10,8 +10,13 @@ It started as `pkg/workflow` in [Lean Go](https://github.com/tung-dnt/lean-go) a
 |---|---|---|
 | `github.com/tung-dnt/leanflow` | `workflow` (definitions and the orchestrator), `worker` (a serial background loop), `log` (a context logger and spans on `log/slog`) | the standard library |
 | `github.com/tung-dnt/leanflow/pgstore` | `pgstore`: `Store`, the PostgreSQL entity store, and `Driver`, which leases due entities and runs them | `pgx/v5` |
+| `github.com/tung-dnt/leanflow/sqlitestore` | `sqlitestore`: `Store`, the SQLite entity store, and `Driver`, which leases due entities and runs them | `modernc.org/sqlite` |
 
-Both modules are released together at the same version: tag `vX.Y.Z` for the root and `pgstore/vX.Y.Z` for pgstore.
+All modules are released together at the same version: tag `vX.Y.Z` for the root, `pgstore/vX.Y.Z` for pgstore and `sqlitestore/vX.Y.Z` for sqlitestore.
+
+### Choosing a store
+
+Use `pgstore` when several processes run workflows against one database. Use `sqlitestore` for one process with a single writer: it needs SQLite 3.38 or newer and uses the pure Go driver `modernc.org/sqlite`, so it needs no CGO.
 
 ## Install
 
@@ -47,12 +52,12 @@ Each transition has two halves:
 
 ## Develop
 
-You need Go, [just](https://github.com/casey/just), golangci-lint, and Docker. The pgstore tests start a PostgreSQL container, unless `LEANFLOW_TEST_DATABASE_URL` names a server.
+You need Go, [just](https://github.com/casey/just), golangci-lint, and Docker. The pgstore tests start a PostgreSQL container, unless `LEANFLOW_TEST_DATABASE_URL` names a server. The sqlitestore tests need no Docker.
 
 ```sh
-just check     # lint, generated-code drift, and the tests of both modules
+just check     # lint, generated-code drift, and the tests of all three modules
 just recovery  # the SIGKILL crash test alone
-just sqlc      # regenerate pgstore/internal/db after a change to its queries
+just sqlc      # regenerate pgstore/internal/db and sqlitestore/internal/db after a change to their queries
 ```
 
 CI runs the same recipes. A green CI run on `main` releases the commits since the last tag, by Conventional Commits: `feat` is a minor bump, `fix` and `perf` are a patch. Run the **Release** workflow by hand to choose the bump.

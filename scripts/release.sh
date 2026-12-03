@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Releases both modules at one version: the tag vX.Y.Z for the root module and pgstore/vX.Y.Z for pgstore, whose go.mod
-# is set to require the root at the same version. The bump comes from the Conventional Commits since the last release
+# Releases all three modules at one version: the tag vX.Y.Z for the root module, and pgstore/vX.Y.Z and
+# sqlitestore/vX.Y.Z for pgstore and sqlitestore, whose go.mod files are set to require the root at the same version. The bump comes from the Conventional Commits since the last release
 # (auto), or from the argument: patch, minor or major.
 #
 # Below v1, a breaking change is a minor bump. At v1 and above, a major bump would need a /vN module path, so it is
@@ -47,6 +47,7 @@ case $bump in
 esac
 
 (cd pgstore && go mod edit -require "github.com/tung-dnt/leanflow@$version")
+(cd sqlitestore && go mod edit -require "github.com/tung-dnt/leanflow@$version")
 
 {
   echo "# Changelog"
@@ -58,9 +59,10 @@ esac
 } >CHANGELOG.next
 mv CHANGELOG.next CHANGELOG.md
 
-git add CHANGELOG.md pgstore/go.mod
+git add CHANGELOG.md pgstore/go.mod sqlitestore/go.mod
 git commit -m "chore(release): $version"
 git tag "$version"
 git tag "pgstore/$version"
-git push origin HEAD:main "$version" "pgstore/$version"
+git tag "sqlitestore/$version"
+git push origin HEAD:main "$version" "pgstore/$version" "sqlitestore/$version"
 gh release create "$version" --title "$version" --notes "$notes"
