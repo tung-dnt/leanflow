@@ -1,0 +1,22 @@
+version: "2"
+sql:
+  - engine: "sqlite"
+    queries: "internal/db/queries.sql"
+    schema: "migrations"
+    gen:
+      go:
+        package: "db"
+        out: "internal/db"
+        sql_package: "database/sql"
+        emit_interface: false
+        emit_empty_slices: true
+        overrides:
+          # SQLite has one integer type, which sqlc maps to int64. These two are the int32 that pgstore's integer
+          # columns are, and the range that a definition's version and an entity's attempts are kept in.
+          - column: "workflow_entities.version"
+            go_type: "int32"
+          - column: "workflow_entities.attempts"
+            go_type: "int32"
+# Every query takes the time as the parameter now, in unix milliseconds from the clock of the Go process: the queries
+# never read SQLite's own. sqlc gives a parameter the type of the first place that it is used, so where that is not a
+# NOT NULL column the first use is cast, as in CAST(sqlc.arg(now) AS INTEGER).
